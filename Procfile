@@ -1,1 +1,1 @@
-web: gunicorn -w 1 -k gthread --threads 4 --timeout 120 app:flask_app
+worker: python bot.py
