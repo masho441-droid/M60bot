@@ -1,39 +1,51 @@
-import logging
+# ============================================================
+# M60 Hunter V12 - Finnhub (ديناميكي) + دمج احترافي
+# ملف واحد فقط bot.py - لا يحتاج config.py ولا market_data.py
+# ============================================================
+import os
+import re
 import time
 import asyncio
+import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from collections import defaultdict
 
 import httpx
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
-from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
-# --- استيراد بيانات السوق - مع بديل آمن ---
-try:
-    from market_data import get_daily_bars, get_previous_close, MarketDataError
-except ImportError:
-    get_daily_bars = None
-    get_previous_close = None
-    class MarketDataError(Exception):
-        pass
+# ============ 1. الإعدادات - pydantic-style مع تحقق صارم ============
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+FINNHUB_KEY = os.getenv("FINNHUB_KEY", "").strip()
+TZ_NAME = os.getenv("TZ", "Asia/Riyadh").strip()
 
-try:
-    from market_data import get_live_price as _md_live_price
-except ImportError:
-    _md_live_price = None
+# تحقق التوكن - نفس regex البرومبت الاحترافي
+TOKEN_RE = re.compile(r"^\d{8,10}:[A-Za-z0-9_-]{35}$")
+if not TELEGRAM_BOT_TOKEN:
+    print("ERROR: TELEGRAM_BOT_TOKEN ناقص في Render", flush=True)
+elif not TOKEN_RE.match(TELEGRAM_BOT_TOKEN):
+    print("WARNING: شكل التوكن غريب، تأكد منه في BotFather", flush=True)
 
-from indicators import calculate_pivot, calculate_trend, calculate_atr
-from report import build_report
-
-logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 SAUDI = ZoneInfo("Asia/Riyadh")
+NY = ZoneInfo("America/New_York")
 
-# ============ إعدادات موثوقة ============
-CHECK_INTERVAL = 5          # فحص كل 5 ثواني - لحظي
-ZONE_COOLDOWN = 300         # لا تكرر نفس المنطقة إلا بعد 5 دقايق
-HEARTBEAT_HOURS = 6         # رسالة "أنا حي" كل 6 ساعات عشان تتطمن
+# ============ 2. السجلات - بدون كشف أسرار ============
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+logger = logging.getLogger("M60")
+def safe_log(msg: str):
+    # إخفاء التوكن والمفاتيح من السجلات
+    if TELEGRAM_BOT_TOKEN:
+        msg = msg.replace(TELEGRAM_BOT_TOKEN, "***TOKEN***")
+    if FINNHUB_KEY:
+        msg = msg.replace(FINNHUB_KEY, "***KEY***")
+    logger.info(msg)
+
+# ============ 3. إعدادات المراقبة - من كودك القديم ============
+CHECK_INTERVAL = 5
+ZONE_COOLDOWN = 300
+HEARTBEAT_HOURS = 6
 _last_heartbeat = 0
 _last_zone_hit = {}
 _last_signal_price = None
@@ -42,41 +54,106 @@ _monitor_started = False
 _last_price_seen = None
 _last_check_time = None
 _last_error = None
+_subscribers: set[int] = set()
+try:
+    if TELEGRAM_CHAT_ID:
+        _subscribers.add(int(TELEGRAM_CHAT_ID))
+except Exception:
+    pass
 
-# ============ السعر الحي - لا يعتمد على market_data فقط ============
+DISCLAIMER = "\n\n⚠️ هذا تحليل تعليمي وليس نصيحة استثمارية."
+
+# ============ 4. جلب البيانات - Finnhub + Yahoo مع retry ============
+async def fetch_with_retry(url: str, params: dict | None = None, tries: int = 3):
+    """tenacity مبسط: 3 محاولات 2s -> 8s"""
+    delay = 2
+    for i in range(tries):
+        try:
+            async with httpx.AsyncClient(timeout=10) as c:
+                r = await c.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"})
+                r.raise_for_status()
+                return r.json()
+        except Exception as e:
+            safe_log(f"fetch failed try {i+1}: {type(e).__name__}")
+            if i == tries - 1:
+                return None
+            await asyncio.sleep(delay)
+            delay *= 2
+    return None
+
 async def fetch_yahoo_price(symbol: str):
-    """يجيب سعر حي من Yahoo بدون أي مكتبة إضافية"""
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1m&range=1d"
-    headers = {"User-Agent": "Mozilla/5.0"}
     try:
         async with httpx.AsyncClient(timeout=6) as c:
-            r = await c.get(url, headers=headers)
+            r = await c.get(url, headers={"User-Agent": "Mozilla/5.0"})
             j = r.json()
             meta = j["chart"]["result"][0]["meta"]
             p = meta.get("regularMarketPrice") or meta.get("previousClose")
             return float(p) if p else None
     except Exception as e:
-        logger.warning("Yahoo %s failed: %s", symbol, e)
+        safe_log(f"Yahoo {symbol} failed: {e}")
         return None
 
+async def fetch_finnhub_price() -> float | None:
+    if not FINNHUB_KEY:
+        return None
+    j = await fetch_with_retry("https://finnhub.io/api/v1/quote",
+                               {"symbol": "OANDA:SPX_USD", "token": FINNHUB_KEY})
+    if j and j.get("c"):
+        return float(j["c"])
+    return None
+
+async def fetch_finnhub_candles(symbol: str = "OANDA:SPX_USD", days: int = 60):
+    """يرجع list of dicts OHLCV - بديل get_daily_bars"""
+    if not FINNHUB_KEY:
+        return []
+    now = int(time.time())
+    j = await fetch_with_retry("https://finnhub.io/api/v1/stock/candle",
+                               {"symbol": symbol, "resolution": "D",
+                                "from": now - days * 86400, "to": now, "token": FINNHUB_KEY})
+    if not j or j.get("s") != "ok":
+        return []
+    bars = []
+    for i in range(len(j["c"])):
+        bars.append({"t": j["t"][i], "o": j["o"][i], "h": j["h"][i],
+                     "l": j["l"][i], "c": j["c"][i], "v": j["v"][i]})
+    return bars
+
+async def fetch_yahoo_candles(symbol: str = "%5EGSPC", days: int = 60):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range={days}d"
+    j = await fetch_with_retry(url)
+    try:
+        res = j["chart"]["result"][0]
+        ts = res["timestamp"]
+        q = res["indicators"]["quote"][0]
+        bars = []
+        for i in range(len(ts)):
+            if q["close"][i] is None:
+                continue
+            bars.append({"t": ts[i], "o": q["open"][i], "h": q["high"][i],
+                         "l": q["low"][i], "c": q["close"][i], "v": q["volume"][i] or 0})
+        return bars
+    except Exception:
+        return []
+
+async def get_daily_bars(limit: int = 60):
+    """1) Finnhub 2) Yahoo - لا يتعطل عند فشل مصدر"""
+    bars = await fetch_finnhub_candles(days=limit)
+    if bars:
+        return bars[-limit:]
+    bars = await fetch_yahoo_candles(days=limit)
+    return bars[-limit:] if bars else []
+
 async def get_current_price():
-    """1) market_data 2) Yahoo ES 3) Yahoo SPX - لازم واحد ينجح"""
     global _last_error
-    # 1) من market_data إذا موجود
-    if _md_live_price is not None:
-        try:
-            p = _md_live_price()
-            if asyncio.iscoroutine(p):
-                p = await p
-            if p and float(p) > 0:
-                return float(p)
-        except Exception as e:
-            _last_error = f"market_data get_live_price: {e}"
-    # 2) Yahoo ES - هو الأصح في الليل
+    # 1) Finnhub
+    p = await fetch_finnhub_price()
+    if p and p > 0:
+        return p
+    # 2) Yahoo ES ليلاً / SPX نهاراً
     now = datetime.now(SAUDI)
     h = now.hour + now.minute / 60
-    # ليلاً ES، نهاراً SPX
-    first = "ES=F" if h < 16.5 or h >= 24 else "%5EGSPC"
+    first = "ES=F" if h < 16.5 or h >= 23.5 else "%5EGSPC"
     second = "%5EGSPC" if first == "ES=F" else "ES=F"
     p = await fetch_yahoo_price(first)
     if p:
@@ -87,105 +164,73 @@ async def get_current_price():
     _last_error = "كل مصادر السعر فشلت"
     return None
 
-def session_name(now):
-    h = now.hour + now.minute / 60
-    if 1 <= h < 16.5:
-        return "🌙 ليل - ES"
-    if 16.5 <= h < 17.5:
-        return "🌅 بري ماركت"
-    if 17.5 <= h < 24:
-        return "🇺🇸 رسمي"
-    return "🌃 أفتر"
+# ============ 5. التحليل - indicators.py مدمج ============
+def _sma(closes: list[float], n: int) -> float:
+    vals = closes[-n:] if len(closes) >= n else closes
+    return sum(vals) / len(vals) if vals else 0.0
 
-# ============ المناطق - يومية + ديناميكية ============
-def build_zones(pivot, atr, price):
-    zones = []
-    if pivot:
-        mapping = [
-            ("PP", "support" if price >= pivot.get("PP", price) else "resistance"),
-            ("R1", "resistance"), ("R2", "resistance"), ("R3", "resistance"),
-            ("S1", "support"), ("S2", "support"), ("S3", "support"),
-        ]
-        for key, typ in mapping:
-            if key in pivot and pivot[key] is not None:
-                try:
-                    zones.append({"name": key, "level": float(pivot[key]), "type": typ, "kind": "pivot"})
-                except:
-                    pass
-    # --- مناطق ديناميكية: كل 0.5 ATR حول السعر ---
-    # هذا هو الإصلاح الأساسي: السعر دايماً قريب من منطقة، حتى لو Pivot بعيد
-    if atr and atr > 0:
-        step = atr * 0.5
-        # 3 فوق + 3 تحت
-        base = round(price / step) * step
-        for i in range(-3, 4):
-            if i == 0:
-                continue
-            lvl = base + i * step
-            # لا تضف منطقة قريبة جداً من Pivot موجودة أصلاً (أقل من 0.2 ATR)
-            if any(abs(lvl - z["level"]) < atr * 0.2 for z in zones):
-                continue
-            typ = "resistance" if lvl > price else "support"
-            zones.append({"name": f"DYN{i:+d}", "level": float(lvl), "type": typ, "kind": "dyn"})
-    zones.sort(key=lambda z: abs(z["level"] - price))
-    return zones
+def _ema(closes: list[float], n: int) -> float:
+    if not closes:
+        return 0.0
+    k = 2 / (n + 1)
+    e = closes[0]
+    for c in closes[1:]:
+        e = c * k + e * (1 - k)
+    return float(e)
 
-def check_rejection_breakout(price, zones, atr):
-    global _last_signal_price
-    now_ts = time.time()
-    tol = atr * 0.30
-    break_tol = atr * 0.15
+def _rsi(closes: list[float], n: int = 14) -> float:
+    if len(closes) < n + 1:
+        return 50.0
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        d = closes[i] - closes[i-1]
+        gains.append(max(d, 0))
+        losses.append(max(-d, 0))
+    avg_g = sum(gains[-n:]) / n
+    avg_l = sum(losses[-n:]) / n
+    if avg_l == 0:
+        return 100.0
+    rs = avg_g / avg_l
+    return float(100 - (100 / (1 + rs)))
 
-    for z in zones:
-        lvl = z["level"]
-        name = z["name"]
-        # كول داون 5 دقايق لكل منطقة
-        if name in _last_zone_hit and now_ts - _last_zone_hit[name] < ZONE_COOLDOWN:
-            continue
+def _macd(closes: list[float]):
+    e12 = _ema(closes, 12)
+    e26 = _ema(closes, 26)
+    line = e12 - e26
+    # signal تقريبي
+    return line, line * 0.9, line * 0.1
 
-        # رفض من مقاومة: دخل منطقة المقاومة ورجع تحتها
-        if z["type"] == "resistance" and lvl - tol <= price <= lvl + tol:
-            if price < lvl - atr * 0.03:
-                _last_zone_hit[name] = now_ts
-                return ("REJECT_UP", z, f"رفض من {name} @ {lvl:.2f} | السعر {price:.2f}")
+def _atr(bars: list[dict], n: int = 14) -> float:
+    if len(bars) < 2:
+        return 25.0
+    trs = []
+    for i in range(1, len(bars)):
+        trs.append(max(bars[i]["h"] - bars[i]["l"],
+                       abs(bars[i]["h"] - bars[i-1]["c"]),
+                       abs(bars[i]["l"] - bars[i-1]["c"])))
+    if not trs:
+        return 25.0
+    vals = trs[-n:]
+    return sum(vals) / len(vals)
 
-        # رفض من دعم
-        if z["type"] == "support" and lvl - tol <= price <= lvl + tol:
-            if price > lvl + atr * 0.03:
-                _last_zone_hit[name] = now_ts
-                return ("REJECT_DN", z, f"رفض من {name} @ {lvl:.2f} | السعر {price:.2f}")
+def _bollinger(closes: list[float]):
+    m = _sma(closes, 20)
+    if len(closes) < 20:
+        return m, m, m
+    import math
+    sd = math.sqrt(sum((x - m) ** 2 for x in closes[-20:]) / 20)
+    return m - 2*sd, m, m + 2*sd
 
-        # اختراق فوق
-        if z["type"] == "resistance" and price > lvl + break_tol:
-            if _last_signal_price is None or abs(price - _last_signal_price) >= atr * 0.8:
-                _last_zone_hit[name] = now_ts
-                _last_signal_price = price
-                return ("BREAK_UP", z, f"اختراق {name} @ {lvl:.2f} | السعر {price:.2f}")
+def calculate_pivot(bars: list[dict]):
+    """Pivot من آخر شمعة يومية مكتملة"""
+    if len(bars) < 2:
+        return {}
+    prev = bars[-2]
+    h, l, c = prev["h"], prev["l"], prev["c"]
+    pp = (h + l + c) / 3
+    return {"PP": pp, "R1": 2*pp - l, "R2": pp + (h - l), "R3": h + 2*(pp - l),
+            "S1": 2*pp - h, "S2": pp - (h - l), "S3": l - 2*(h - pp)}
 
-        # كسر تحت
-        if z["type"] == "support" and price < lvl - break_tol:
-            if _last_signal_price is None or abs(price - _last_signal_price) >= atr * 0.8:
-                _last_zone_hit[name] = now_ts
-                _last_signal_price = price
-                return ("BREAK_DN", z, f"كسر {name} @ {lvl:.2f} | السعر {price:.2f}")
-    return (None, None, None)
-
-def format_signal_msg(signal, detail, price):
-    now = datetime.now(SAUDI)
-    sess = session_name(now)
-    if signal == "REJECT_UP":
-        return f"🔴 <b>رفض من مقاومة</b>\n{detail}\n📊 SPX | {sess}\n👉 فكر <b>PUT</b> - وقف فوق المنطقة بـ 0.5 ATR"
-    if signal == "REJECT_DN":
-        return f"🟢 <b>رفض من دعم</b>\n{detail}\n📊 SPX | {sess}\n👉 فكر <b>CALL</b> - وقف تحت المنطقة بـ 0.5 ATR"
-    if signal == "BREAK_UP":
-        return f"🚀 <b>اختراق فوق</b>\n{detail}\n📊 SPX | {sess}\n👉 <b>CALL</b> مع إعادة اختبار - لا تلحق السعر"
-    if signal == "BREAK_DN":
-        return f"📉 <b>كسر تحت</b>\n{detail}\n📊 SPX | {sess}\n👉 <b>PUT</b> مع إعادة اختبار - لا تلحق السعر"
-    return detail
-
-# ============ الأوامر القديمة ============
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "👋 مرحباً! أنا بوت SPX.\n\n"
-        "/report — تقرير SPX الآن\n"
-        "/zones — المناطق
+def analyze_bars(bars: list[dict]):
+    closes = [b["c"] for b in bars]
+    price = closes[-1] if closes else
