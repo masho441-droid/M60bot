@@ -1,17 +1,13 @@
 services:
-  - type: web
-    name: spx-telegram-bot
+    - type: worker
+    name: M60bot
     env: python
-    plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn -w 1 -k gthread --threads 4 --timeout 120 app:flask_app
+    startCommand: python bot.py
     envVars:
-      - key: POLYGON_API_KEY
+            - key: TELEGRAM_BOT_TOKEN
         sync: false
-      - key: TELEGRAM_BOT_TOKEN
+            - key: TELEGRAM_CHAT_ID
         sync: false
-      - key: TELEGRAM_CHAT_ID
+            - key: FINNHUB_KEY
         sync: false
-      - key: TZ
-        value: UTC
-    autoDeploy: true
