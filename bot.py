@@ -1,4 +1,4 @@
-# M60 Hunter V12 - Finnhub (ديناميكي) - ملف واحد bot.py
+# M60 Hunter V12 - Finnhub (ديناميكي) - ملف واحد bot.py - نسخة مصححة
 import os
 import re
 import time
@@ -114,10 +114,11 @@ async def fetch_yahoo_candles(symbol: str = "%5EGSPC", days: int = 60):
         return []
 
 async def get_daily_bars(limit: int = 60):
-    bars = await fetch_finnhub_candles(days=limit)
+    # تصحيح: الشموع من Yahoo SPX الكاش أولاً، Finnhub بس احتياط
+    bars = await fetch_yahoo_candles(days=limit)
     if bars:
         return bars[-limit:]
-    bars = await fetch_yahoo_candles(days=limit)
+    bars = await fetch_finnhub_candles(days=limit)
     return bars[-limit:] if bars else []
 
 async def get_current_price():
@@ -244,14 +245,18 @@ def signal_for(ind: dict):
 def build_zones(pivot, atr, price):
     zones = []
     if pivot:
-        mapping = [("PP", "support" if price >= pivot.get("PP", price) else "resistance"), ("R1", "resistance"), ("R2", "resistance"), ("R3", "resistance"), ("S1", "support"), ("S2", "support"), ("S3", "support")]
-        for key, typ in mapping:
+        for key in ["PP", "R1", "R2", "R3", "S1", "S2", "S3"]:
             if key in pivot and pivot[key] is not None:
                 try:
-                    zones.append({"name": key, "level": float(pivot[key]), "type": typ, "kind": "pivot"})
+                    lvl = float(pivot[key])
+                    # تصحيح: النوع حسب موقع المنطقة من السعر، مو حسب اسمها
+                    typ = "resistance" if lvl > price else "support"
+                    zones.append({"name": key, "level": lvl, "type": typ, "kind": "pivot"})
                 except Exception:
                     pass
     if atr and atr > 0:
+        # تصحيح: حد للـ ATR عشان لا ينفجر من شموع OANDA يوم الأحد
+        atr = min(atr, 90.0)
         step = atr * 0.5
         base = round(price / step) * step
         for i in range(-3, 4):
@@ -379,7 +384,11 @@ async def cmd_zones(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         zones = build_zones(pivot, atr, price)
         now = datetime.now(SAUDI)
-        lines = [f"📊 <b>M60 Hunter V12 - Finnhub (ديناميكي)</b>", f"📍 <b>SPX @ {price:.2f}</b> | {session_name(now)} | ATR {atr:.1f}\n", "المناطق من الأقرب للأبعد:"]
+        is_sunday = now.weekday() == 6
+        lines = [f"📊 <b>M60 Hunter V12 - Finnhub (ديناميكي)</b>", f"📍 <b>SPX @ {price:.2f}</b> | {session_name(now)} | ATR {min(atr, 90.0):.1f}\n"]
+        if is_sunday:
+            lines.append("⚠️ السوق مغلق (أحد) - السعر ثابت من إغلاق الجمعة، والمناطق للمراقبة فقط.\n")
+        lines.append("المناطق من الأقرب للأبعد:")
         for z in zones[:8]:
             dist = z["level"] - price
             arrow = "⬆️" if dist > 0 else "⬇️"
